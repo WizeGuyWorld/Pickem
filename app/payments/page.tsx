@@ -533,7 +533,7 @@ export default function PaymentsPage() {
 
                     <Link
                         href="/board"
-                        className="py-4 text-center text-xs font-bold text-emerald-400"
+                        className="py-4 text-center text-xs font-bold text-zinc-500"
                     >
                         Board
                     </Link>
