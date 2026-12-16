@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import AppHeader from "@/components/AppHeader";
@@ -20,52 +21,99 @@ export default function BoardPage() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const [weekNumber, setWeekNumber] = useState<number | null>(null);
+    const [seasonYear, setSeasonYear] = useState<number | null>(null);
+    const [weekStatus, setWeekStatus] = useState<string | null>(null);
+    const loadingRef = useRef(false);
+    const router = useRouter();
 
-    async function loadBoard() {
-        setLoading(true);
-        setError("");
+    const loadBoard = useCallback(async (quiet = false) => {
+        if (loadingRef.current) return;
+        loadingRef.current = true;
+        if (!quiet) {
+            setLoading(true);
+            setError("");
+        }
 
         try {
+            const { data: { user }, error: userError } = await supabase.auth.getUser();
+            if (userError || !user) {
+                router.replace("/login");
+                return;
+            }
+
+            const { data: season, error: seasonError } = await supabase
+                .from("seasons")
+                .select("id, season_year")
+                .eq("status", "active")
+                .maybeSingle();
+
+            if (seasonError) throw new Error(seasonError.message);
+
+            if (!season) {
+                setSeasonYear(null);
+                setWeekNumber(null);
+                setWeekStatus(null);
+                setRows([]);
+                setError("");
+                return;
+            }
+
             const { data: week, error: weekError } = await supabase
                 .from("weeks")
-                .select("id, week_number")
+                .select("id, week_number, status")
+                .eq("season_id", season.id)
                 .eq("is_active", true)
-                .single();
+                .maybeSingle();
 
-            if (weekError || !week) {
-                throw new Error(
-                    weekError?.message ?? "Active week could not be loaded."
-                );
+            if (weekError) throw new Error(weekError.message);
+
+            if (!week) {
+                setSeasonYear(season.season_year);
+                setWeekNumber(null);
+                setWeekStatus(null);
+                setRows([]);
+                setError("");
+                return;
             }
-
-            setWeekNumber(week.week_number);
 
             const { data: boardData, error: boardError } =
-                await supabase.rpc("get_week_board", {
-                    p_week_id: week.id,
-                });
+                await supabase.rpc("get_week_board", { p_week_id: week.id });
 
-            if (boardError) {
-                throw new Error(boardError.message);
-            }
+            if (boardError) throw new Error(boardError.message);
 
+            setSeasonYear(season.season_year);
+            setWeekNumber(week.week_number);
+            setWeekStatus(week.status);
             setRows((boardData as BoardRow[]) ?? []);
+            setError("");
         } catch (err) {
             console.error("LOAD BOARD ERROR:", err);
-
-            setError(
-                err instanceof Error
-                    ? err.message
-                    : "Unable to load the draft board."
-            );
+            if (!quiet) {
+                setRows([]);
+                setSeasonYear(null);
+                setWeekNumber(null);
+                setWeekStatus(null);
+            }
+            setError(err instanceof Error ? err.message : "Unable to load the draft board.");
         } finally {
+            loadingRef.current = false;
             setLoading(false);
         }
-    }
+    }, [router]);
 
     useEffect(() => {
-        loadBoard();
-    }, []);
+        void loadBoard();
+        // Refresh the database view without querying the external odds API.
+        const timer = setInterval(() => {
+            if (document.visibilityState === "visible") void loadBoard(true);
+        }, 30000);
+        const refreshOnFocus = () => { void loadBoard(true); };
+        window.addEventListener("focus", refreshOnFocus);
+        return () => {
+            clearInterval(timer);
+            window.removeEventListener("focus", refreshOnFocus);
+        };
+    }, [loadBoard]);
 
     function statusStyle(status: string) {
         if (status === "picked") {
@@ -107,15 +155,24 @@ export default function BoardPage() {
 
                 <header className="mb-6">
                     <p className="text-sm font-semibold uppercase tracking-[0.25em] text-emerald-400">
-                        Week {weekNumber}
+                        {seasonYear !== null ? `${seasonYear} Season` : "Pickem"}
+                        {weekNumber !== null ? ` · Week ${weekNumber}` : ""}
                     </p>
 
-                    <h1 className="mt-2 text-3xl font-bold">
-                        Draft Board
-                    </h1>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+                        <h1 className="text-3xl font-bold">Draft Board</h1>
+                        <button type="button" onClick={() => void loadBoard(true)}
+                            className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-bold text-zinc-300">
+                            Refresh
+                        </button>
+                    </div>
 
                     <p className="mt-1 text-sm text-zinc-400">
-                        Live order and pick status
+                        {weekStatus === "complete" ? "Completed week · Pick results"
+                            : weekStatus === "setup" ? "Upcoming draft order"
+                            : weekStatus === "paused" ? "Draft paused"
+                            : weekNumber === null ? "Season and week availability"
+                            : "Live order and pick status"}
                     </p>
                 </header>
 
@@ -123,6 +180,24 @@ export default function BoardPage() {
                     <div className="mb-4 rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-red-300">
                         {error}
                     </div>
+                )}
+
+                {!error && weekNumber === null && (
+                    <section className="rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
+                        <h2 className="font-bold">{seasonYear === null ? "No active season" : "No active week"}</h2>
+                        <p className="mt-2 text-sm text-zinc-400">
+                            The board will open when the commissioner starts the next competition week.
+                        </p>
+                        <Link href="/standings" className="mt-4 inline-block text-sm font-bold text-emerald-400">
+                            View season standings
+                        </Link>
+                    </section>
+                )}
+
+                {!error && weekNumber !== null && rows.length === 0 && (
+                    <p className="rounded-2xl border border-zinc-800 bg-zinc-900 p-4 text-sm text-zinc-400">
+                        No draft order has been created yet.
+                    </p>
                 )}
 
                 <section className="space-y-3">

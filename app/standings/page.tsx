@@ -5,6 +5,13 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import AppHeader from "@/components/AppHeader";
 
+type Season = {
+    id: number;
+    season_year: number;
+    name: string;
+    status: "upcoming" | "active" | "completed";
+};
+
 type Standing = {
     participant_id: number;
     name: string;
@@ -33,53 +40,107 @@ export default function StandingsPage() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const [isAdmin, setIsAdmin] = useState(false);
+    const [seasons, setSeasons] = useState<Season[]>([]);
+    const [selectedSeasonId, setSelectedSeasonId] =
+        useState<number | null>(null);
 
     useEffect(() => {
         loadStandings();
     }, []);
 
-    async function loadStandings() {
+    async function loadStandings(seasonId?: number) {
         setLoading(true);
         setError("");
+        setStandings([]);
+        setFinancials(null);
 
         try {
             const {
                 data: { user },
             } = await supabase.auth.getUser();
 
-            if (user) {
-                const { data: participant } = await supabase
-                    .from("participants")
-                    .select("is_admin")
-                    .eq("auth_user_id", user.id)
-                    .maybeSingle();
-
-                setIsAdmin(Boolean(participant?.is_admin));
+            if (!user) {
+                throw new Error("Please sign in.");
             }
 
-            const { data: standingsData, error: standingsError } =
-                await supabase
-                    .from("standings_full")
-                    .select("*")
-                    .order("current_rank")
-                    .order("name");
+            const { data: participant } = await supabase
+                .from("participants")
+                .select("is_admin")
+                .eq("auth_user_id", user.id)
+                .maybeSingle();
+
+            setIsAdmin(Boolean(participant?.is_admin));
+
+            const {
+                data: seasonData,
+                error: seasonError,
+            } = await supabase
+                .from("seasons")
+                .select("id, season_year, name, status")
+                .order("season_year", {
+                    ascending: false,
+                });
+
+            if (seasonError) {
+                throw new Error(seasonError.message);
+            }
+
+            const availableSeasons =
+                (seasonData as Season[]) ?? [];
+
+            setSeasons(availableSeasons);
+
+            const selectedSeason =
+                availableSeasons.find(
+                    (s) => s.id === seasonId
+                ) ??
+                availableSeasons.find(
+                    (s) => s.status === "active"
+                ) ??
+                availableSeasons.find(
+                    (s) => s.status === "completed"
+                ) ??
+                availableSeasons[0];
+
+            if (!selectedSeason) {
+                throw new Error("No seasons found.");
+            }
+
+            setSelectedSeasonId(selectedSeason.id);
+
+            const {
+                data: standingsData,
+                error: standingsError,
+            } = await supabase
+                .from("season_standings_full")
+                .select("*")
+                .eq("season_id", selectedSeason.id)
+                .order("current_rank")
+                .order("name");
 
             if (standingsError) {
                 throw new Error(standingsError.message);
             }
 
-            const { data: financialData, error: financialError } =
-                await supabase
-                    .from("competition_financials")
-                    .select("*")
-                    .single();
+            const {
+                data: financialData,
+                error: financialError,
+            } = await supabase
+                .from("season_competition_financials")
+                .select("*")
+                .eq("season_id", selectedSeason.id)
+                .single();
 
             if (financialError) {
                 throw new Error(financialError.message);
             }
 
-            setStandings((standingsData as Standing[]) ?? []);
+            setStandings(
+                (standingsData as Standing[]) ?? []
+            );
+
             setFinancials(financialData as Financials);
+
         } catch (err) {
             setError(
                 err instanceof Error
@@ -115,6 +176,28 @@ export default function StandingsPage() {
                     <p className="mt-1 text-sm text-zinc-400">
                         Record, penalties, and projected payouts
                     </p>
+
+                    <select
+                        value={selectedSeasonId ?? ""}
+                        onChange={(e) =>
+                            loadStandings(Number(e.target.value))
+                        }
+                        className="mt-4 w-full rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-3 font-bold text-white"
+                    >
+                        {seasons.map((season) => (
+                            <option
+                                key={season.id}
+                                value={season.id}
+                            >
+                                {season.name}
+                                {season.status === "active"
+                                    ? " - ACTIVE"
+                                    : season.status === "upcoming"
+                                        ? " - UPCOMING"
+                                        : " - COMPLETED"}
+                            </option>
+                        ))}
+                    </select>
                 </header>
 
                 {error && (
@@ -160,12 +243,12 @@ export default function StandingsPage() {
                             {isAdmin ? (
                                 <>
                                     <p>
-                                        Penalties collected: $
+                                        Penalties assessed: $
                                         {Number(financials.total_penalty_money).toFixed(2)}
                                     </p>
 
                                     <p className="mt-1">
-                                        75% penalty contribution: $
+                                        Penalty contribution: $
                                         {Number(
                                             financials.penalty_money_to_prize_pool
                                         ).toFixed(2)}

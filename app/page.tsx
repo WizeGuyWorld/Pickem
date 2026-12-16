@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import AppHeader from "@/components/AppHeader";
 import Link from "next/link";
@@ -39,6 +39,32 @@ type CurrentParticipant = {
   name: string;
 };
 
+function timestampMs(value: string | null | undefined): number | null {
+    if (!value) return null;
+    const result = Date.parse(value);
+    return Number.isFinite(result) ? result : null;
+}
+
+function formatClock(milliseconds: number): string {
+    const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
+    return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function formatCountdown(milliseconds: number): string {
+    const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor((seconds % 86400) / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const remainder = seconds % 60;
+
+    return `${days > 0 ? `${days}d ` : ""}${String(hours).padStart(2, "0")}h ${String(minutes).padStart(2, "0")}m ${String(remainder).padStart(2, "0")}s`;
+}
+
+function isGameOpen(game: Game, now: number): boolean {
+    const kickoff = timestampMs(game.game_time);
+    return kickoff !== null && kickoff > now;
+}
+
 export default function Home() {
     const [games, setGames] = useState<Game[]>([]);
     const [picks, setPicks] = useState<Pick[]>([]);
@@ -46,29 +72,19 @@ export default function Home() {
     const [loading, setLoading] = useState(true);
     const [filter, setFilter] = useState("All");
     const [error, setError] = useState("");
-    const [timeRemaining, setTimeRemaining] = useState("00:00");
     const [submittingPick, setSubmittingPick] = useState(false);
-    const [revealPickNames, setRevealPickNames] = useState(false);
-    const processedExpiration = useRef<string | null>(null);
+    const processingExpiration = useRef<string | null>(null);
+    const lastExpirationAttempt = useRef<{ key: string; at: number } | null>(null);
     const [currentParticipant, setCurrentParticipant] =
         useState<CurrentParticipant | null>(null);
     const [weekId, setWeekId] = useState<number | null>(null);
     const [weekNumber, setWeekNumber] = useState<number | null>(null);
+    const [seasonYear, setSeasonYear] = useState<number | null>(null);
+    const [weekStatus, setWeekStatus] = useState<string | null>(null);
+    const [makeupDeadlineAt, setMakeupDeadlineAt] = useState<string | null>(null);
     const [now, setNow] = useState(Date.now());
 
-    useEffect(() => {
-        loadDraft();
-    }, []);
-
-    useEffect(() => {
-        const interval = setInterval(() => {
-            setNow(Date.now());
-        }, 15000);
-
-        return () => clearInterval(interval);
-    }, []);
-
-    async function loadDraft() {
+    const loadDraft = useCallback(async () => {
         setLoading(true);
         setError("");
 
@@ -100,28 +116,53 @@ export default function Home() {
                 participantData as CurrentParticipant
             );
 
+            const clearWeek = () => {
+                setWeekId(null);
+                setWeekNumber(null);
+                setWeekStatus(null);
+                setMakeupDeadlineAt(null);
+                setGames([]);
+                setPicks([]);
+                setTurns([]);
+            };
+
+            const { data: season, error: seasonError } = await supabase
+                .from("seasons")
+                .select("id, season_year")
+                .eq("status", "active")
+                .maybeSingle();
+
+            if (seasonError) {
+                throw new Error(`Season error: ${seasonError.message}`);
+            }
+
+            setSeasonYear(season?.season_year ?? null);
+
+            if (!season) {
+                clearWeek();
+                return;
+            }
+
             const { data: week, error: weekError } = await supabase
                 .from("weeks")
-                .select("id, week_number, reveal_pick_names")
+                .select("id, week_number, status, makeup_deadline_at")
+                .eq("season_id", season.id)
                 .eq("is_active", true)
-                .single();
+                .maybeSingle();
 
-            if (weekError || !week) {
-                throw new Error(
-                    weekError?.message ?? "No active week found."
-                );
+            if (weekError) {
+                throw new Error(`Week error: ${weekError.message}`);
+            }
+
+            if (!week) {
+                clearWeek();
+                return;
             }
 
             setWeekId(week.id);
             setWeekNumber(week.week_number);
-            setRevealPickNames(Boolean(week.reveal_pick_names));
-
-
-            if (!week) {
-                throw new Error("Week{weekNumber} was not returned.");
-            }
-
-            setRevealPickNames(Boolean(week.reveal_pick_names));
+            setWeekStatus(week.status);
+            setMakeupDeadlineAt(week.makeup_deadline_at);
 
             const { data: gamesData, error: gamesError } = await supabase
                 .from("games")
@@ -181,6 +222,14 @@ export default function Home() {
             setTurns((turnsData as unknown as Turn[]) ?? []);
         } catch (err) {
             console.error("LOAD DRAFT ERROR:", err);
+            setWeekStatus(null);
+            setWeekId(null);
+            setWeekNumber(null);
+            setSeasonYear(null);
+            setMakeupDeadlineAt(null);
+            setGames([]);
+            setPicks([]);
+            setTurns([]);
 
             setError(
                 err instanceof Error
@@ -188,9 +237,19 @@ export default function Home() {
                     : "Unknown error loading draft."
             );
         } finally {
+            setNow(Date.now());
             setLoading(false);
         }
-    }
+    }, []);
+
+    useEffect(() => {
+        void loadDraft();
+    }, [loadDraft]);
+
+    useEffect(() => {
+        const interval = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(interval);
+    }, []);
 
     const onClock = turns.find(
         (turn) => turn.status === "on_clock"
@@ -203,70 +262,77 @@ export default function Home() {
         )
         : undefined;
 
+    const isDrafting = weekId !== null && weekStatus === "drafting";
+    const deadlineMs = timestampMs(makeupDeadlineAt);
+    const myExpiryMs = timestampMs(myTurn?.expires_at);
+    const clockExpiryMs = timestampMs(onClock?.expires_at);
+    const timeRemaining = clockExpiryMs === null ? "00:00" : formatClock(clockExpiryMs - now);
+
+    const makeupWindowOpen =
+        isDrafting && deadlineMs !== null && now < deadlineMs;
+
     const canMakeNormalPick =
-        myTurn?.status === "on_clock";
+        isDrafting && myTurn?.status === "on_clock" &&
+        myExpiryMs !== null && now < myExpiryMs;
 
     const canMakeMakeupPick =
-        myTurn?.status === "skipped";
+        makeupWindowOpen && myTurn?.status === "skipped";
 
-    const canMakePick =
-        canMakeNormalPick || canMakeMakeupPick;
+    const canMakePick = canMakeNormalPick || canMakeMakeupPick;
+    const makeupClosed = weekStatus === "complete" ||
+        (deadlineMs !== null && now >= deadlineMs);
+    const deadlineLabel = deadlineMs === null ? null :
+        new Intl.DateTimeFormat("en-US", {
+            timeZone: "America/Chicago",
+            weekday: "long",
+            month: "short",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
+            timeZoneName: "short",
+        }).format(new Date(deadlineMs));
+
+    const clockKey = onClock && weekId !== null
+        ? `${weekId}:${onClock.participant_id}:${onClock.expires_at}`
+        : null;
 
     useEffect(() => {
-        if (!onClock?.expires_at) {
-            setTimeRemaining("00:00");
+        if (!isDrafting || weekId === null || clockExpiryMs === null ||
+            now < clockExpiryMs || clockKey === null ||
+            processingExpiration.current !== null) {
             return;
         }
 
-        let stopped = false;
+        const previousAttempt = lastExpirationAttempt.current;
+        if (previousAttempt?.key === clockKey && now - previousAttempt.at < 10000) {
+            return;
+        }
 
-        async function updateClock() {
-            if (!onClock?.expires_at || stopped) return;
+        processingExpiration.current = clockKey;
+        lastExpirationAttempt.current = { key: clockKey, at: now };
 
-            const expiresAt = new Date(onClock.expires_at).getTime();
-            const difference = Math.max(0, expiresAt - Date.now());
-            const totalSeconds = Math.floor(difference / 1000);
-
-            const minutes = Math.floor(totalSeconds / 60);
-            const seconds = totalSeconds % 60;
-
-            setTimeRemaining(
-                `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
-            );
-
-            // Clock expired
-            if (
-                difference <= 0 &&
-                processedExpiration.current !== onClock.expires_at
-            ) {
-                processedExpiration.current = onClock.expires_at;
-
+        async function expireTurn() {
+            try {
                 const { error: timeoutError } = await supabase.rpc(
                     "process_expired_turn",
-                    {
-                        p_week_id: weekId,
-                    }
+                    { p_week_id: weekId }
                 );
 
                 if (timeoutError) {
-                    console.error("TIMEOUT ERROR:", timeoutError);
-                    setError(`Timeout error: ${timeoutError.message}`);
-                    return;
+                    throw new Error(timeoutError.message);
                 }
 
                 await loadDraft();
+            } catch (err) {
+                console.error("TIMEOUT ERROR:", err);
+                setError(`Timeout error: ${err instanceof Error ? err.message : "Unable to process expired turn."}`);
+            } finally {
+                processingExpiration.current = null;
             }
         }
 
-        updateClock();
-
-        const timer = setInterval(updateClock, 1000);
-
-        return () => {
-            stopped = true;
-            clearInterval(timer);
-        };
-    }, [onClock?.expires_at]);
+        void expireTurn();
+    }, [isDrafting, weekId, clockExpiryMs, clockKey, now, loadDraft]);
 
     const nextTurn = turns.find(
         (turn) =>
@@ -294,11 +360,7 @@ export default function Home() {
 
         if (filter === "Available") {
             return games.filter((game) => {
-                const gameStarted =
-                    !!game.game_time &&
-                    new Date(game.game_time).getTime() <= now;
-
-                if (gameStarted) {
+                if (!isGameOpen(game, now)) {
                     return false;
                 }
 
@@ -344,6 +406,7 @@ export default function Home() {
                     weekday: "long",
                     month: "short",
                     day: "numeric",
+                    timeZone: "America/Chicago",
                 })
                 : "Time TBD";
 
@@ -359,11 +422,12 @@ export default function Home() {
 
     return (
         <main className="min-h-screen bg-zinc-950 pb-24 text-white">
-            <div className="mx-auto max-w-7x1 px-4 py-6">
+            <div className="mx-auto max-w-7xl px-4 py-6">
                 <AppHeader />
                 <header className="mb-6">
                     <p className="text-sm font-semibold uppercase tracking-[0.25em] text-emerald-400">
-                        Week {weekNumber} Draft
+                        {seasonYear !== null ? `${seasonYear} Season` : "Pickem"}
+                        {weekNumber !== null ? ` · Week ${weekNumber}` : ""}
                     </p>
 
                     <div className="mt-2 flex items-end justify-between">
@@ -373,12 +437,20 @@ export default function Home() {
                             </h1>
 
                             <p className="mt-1 text-sm text-zinc-400">
-                                {completedCount} of 15 picks complete
+                                {weekId !== null
+                                    ? `${completedCount} of ${turns.length} picks complete`
+                                    : "Waiting for the next competition week"}
                             </p>
                         </div>
 
-                        <div className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-sm font-semibold text-emerald-400">
-                            LIVE
+                        <div className={`rounded-full border px-3 py-1 text-sm font-semibold ${isDrafting
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                            : "border-zinc-700 bg-zinc-900 text-zinc-400"}`}>
+                            {isDrafting ? "LIVE" : weekStatus === "complete" ? "COMPLETE"
+                                : weekStatus === "paused" ? "PAUSED"
+                                : weekStatus === "setup" ? "SETUP"
+                                    : error && weekId === null ? "UNAVAILABLE"
+                                    : seasonYear !== null ? "WAITING" : "OFFSEASON"}
                         </div>
                     </div>
                 </header>
@@ -389,58 +461,128 @@ export default function Home() {
                     </div>
                 )}
 
-                <section className="mb-6 rounded-3xl border border-emerald-500/20 bg-zinc-900 p-5 shadow-2xl">
-                    <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
-                        On the clock
-                    </p>
-
-                    {onClock ? (
-                        <>
-                            <div className="mt-3 flex items-center justify-between">
-                                <div>
-                                    <h2 className="text-2xl font-bold">
-                                        {onClock.participants?.name}
-                                    </h2>
-
-                                    <p className="text-sm text-zinc-400">
-                                        Pick #{onClock.turn_number}
-                                    </p>
-                                </div>
-
-                                <div className="text-right">
-                                    <p
-                                        className={`font-mono text-3xl font-bold ${timeRemaining === "00:00"
-                                                ? "text-red-500"
-                                                : "text-emerald-400"
-                                            }`}
-                                    >
-                                        {timeRemaining}
-                                    </p>
-
-                                    <p className="text-xs text-zinc-500">
-                                        remaining
-                                    </p>
-                                </div>
-                            </div>
-
-                            <div className="mt-4 border-t border-zinc-800 pt-4">
-                                <p className="text-xs uppercase tracking-wider text-zinc-500">
-                                    Up next
-                                </p>
-
-                                <p className="mt-1 font-semibold">
-                                    {nextTurn?.participants?.name ??
-                                        "No one"}
-                                </p>
-                            </div>
-                        </>
-                    ) : (
-                        <p className="mt-3 text-zinc-400">
-                            No participant is currently on the
-                            clock.
+                {weekId === null && !error && (
+                    <section className="mb-6 rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
+                        <h2 className="text-lg font-bold">
+                            {seasonYear === null ? "No active season" : "No active week"}
+                        </h2>
+                        <p className="mt-2 text-sm text-zinc-400">
+                            The commissioner will open the next draft when it is ready.
                         </p>
-                    )}
-                </section>
+                    </section>
+                )}
+
+                {weekId !== null && (
+                    <section className="mb-6 rounded-3xl border border-emerald-500/20 bg-zinc-900 p-5 shadow-2xl">
+                        <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
+                            On the clock
+                        </p>
+
+                        {onClock && isDrafting ? (
+                            <>
+                                <div className="mt-3 flex items-center justify-between">
+                                    <div>
+                                        <h2 className="text-2xl font-bold">
+                                            {onClock.participants?.name}
+                                        </h2>
+
+                                        <p className="text-sm text-zinc-400">
+                                            Pick #{onClock.turn_number}
+                                        </p>
+                                    </div>
+
+                                    <div className="text-right">
+                                        <p
+                                            className={`font-mono text-3xl font-bold ${timeRemaining === "00:00"
+                                                    ? "text-red-500"
+                                                    : "text-emerald-400"
+                                                }`}
+                                        >
+                                            {timeRemaining}
+                                        </p>
+
+                                        <p className="text-xs text-zinc-500">
+                                            remaining
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <div className="mt-4 border-t border-zinc-800 pt-4">
+                                    <p className="text-xs uppercase tracking-wider text-zinc-500">
+                                        Up next
+                                    </p>
+
+                                    <p className="mt-1 font-semibold">
+                                        {nextTurn?.participants?.name ??
+                                            "No one"}
+                                    </p>
+                                </div>
+                            </>
+                        ) : (
+                            <p className="mt-3 text-zinc-400">
+                                {weekStatus === "complete"
+                                    ? "This draft is complete."
+                                    : weekStatus === "setup"
+                                        ? "The draft has not started."
+                                        : weekStatus === "paused"
+                                            ? "The draft is paused."
+                                            : "No participant is currently on the clock."}
+                            </p>
+                        )}
+                    </section>
+                )}
+
+                {weekId !== null && (
+                    <section className={`mb-5 rounded-3xl border bg-zinc-900 p-5 ${makeupClosed
+                        ? "border-red-500/30"
+                        : makeupWindowOpen
+                            ? "border-emerald-500/30"
+                            : "border-zinc-800"}`}>
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div>
+                                <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
+                                    Makeup pick deadline
+                                </p>
+                                <p className="mt-2 text-lg font-bold">
+                                    {deadlineLabel ?? (weekStatus === "setup"
+                                        ? "Sunday · 11:59 AM CT (default)"
+                                        : "No deadline configured")}
+                                </p>
+                            </div>
+
+                            <span className={`rounded-full border px-3 py-1 text-xs font-bold ${makeupClosed
+                                ? "border-red-500/30 bg-red-500/10 text-red-400"
+                                : makeupWindowOpen
+                                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                                    : "border-zinc-700 text-zinc-400"}`}>
+                                {makeupClosed ? "CLOSED" : makeupWindowOpen ? "OPEN" : "NOT OPEN"}
+                            </span>
+                        </div>
+
+                        {makeupWindowOpen && deadlineMs !== null ? (
+                            <>
+                                <p className="mt-3 font-mono text-xl font-bold text-emerald-400 tabular-nums">
+                                    {formatCountdown(deadlineMs - now)}
+                                </p>
+                                <p className="mt-1 text-sm text-zinc-400">
+                                    {myTurn?.status === "skipped"
+                                        ? "You can make a makeup pick from the available games."
+                                        : "Skipped participants may make a pick until this deadline."}
+                                </p>
+                            </>
+                        ) : (
+                            <p className={`mt-3 text-sm ${makeupClosed ? "font-semibold text-red-400" : "text-zinc-400"}`}>
+                                {makeupClosed
+                                    ? "Makeup Picks Closed"
+                                    : weekStatus === "setup"
+                                        ? "Makeup picks open when the draft starts."
+                                        : weekStatus === "paused"
+                                            ? "The draft is paused."
+                                            : "Makeup picks are not available right now."}
+                            </p>
+                        )}
+                    </section>
+                )}
 
                 <div className="mb-5 grid grid-cols-4 gap-2 text-sm">
                     {[
@@ -479,9 +621,9 @@ export default function Home() {
 
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                                 {dayGames.map((game) => {
-                                    const gameStarted =
-                                        !!game.game_time &&
-                                        new Date(game.game_time).getTime() <= now;
+                                    const kickoff = timestampMs(game.game_time);
+                                    const gameStarted = kickoff !== null && kickoff <= now;
+                                    const gameUnavailable = !isGameOpen(game, now);
 
                                     return (
                                         <article
@@ -526,12 +668,12 @@ export default function Home() {
                                                             key={selection.id}
                                                             onClick={() => submitPick(selection)}
                                                             disabled={
-                                                                gameStarted ||
+                                                                gameUnavailable ||
                                                                 Boolean(takenBy) ||
                                                                 submittingPick ||
                                                                 !canMakePick
                                                             }
-                                                            className={`min-h-20 rounded-2xl border p-3 text-left ${gameStarted
+                                                            className={`min-h-20 rounded-2xl border p-3 text-left disabled:cursor-not-allowed ${gameUnavailable
                                                                     ? "cursor-not-allowed border-zinc-800 bg-zinc-950 text-zinc-600"
                                                                     : takenBy
                                                                         ? "cursor-not-allowed border-zinc-800 bg-zinc-950 text-zinc-600"
@@ -546,11 +688,19 @@ export default function Home() {
                                                                 <p className="mt-1 text-xs font-bold text-red-400">
                                                                     Closed
                                                                 </p>
+                                                            ) : kickoff === null ? (
+                                                                <p className="mt-1 text-xs text-zinc-500">
+                                                                    Kickoff time TBD
+                                                                </p>
                                                             ) : takenBy ? (
                                                                 <p className="mt-1 text-xs text-zinc-600">
                                                                     {takenBy !== "Taken"
                                                                         ? `Taken by ${takenBy}`
                                                                         : "Taken"}
+                                                                </p>
+                                                            ) : myTurn?.status === "skipped" && makeupClosed ? (
+                                                                <p className="mt-1 text-xs font-semibold text-red-400">
+                                                                    Makeup closed
                                                                 </p>
                                                             ) : canMakePick ? (
                                                                 <p className="mt-1 text-xs text-emerald-400">
@@ -621,9 +771,11 @@ export default function Home() {
             return;
         }
 
-        if (!canMakePick) {
+        if (weekId === null || !canMakePick || submittingPick) {
             setError(
-                "You cannot make a pick right now."
+                myTurn?.status === "skipped" && makeupClosed
+                    ? "The makeup pick deadline has passed."
+                    : "You cannot make a pick right now."
             );
             return;
         }
@@ -638,6 +790,28 @@ export default function Home() {
         );
 
         if (!confirmed) return;
+
+        // Recheck times after the confirmation dialog; the database
+        // remains the authoritative source for all pick validation.
+        const submittedAt = Date.now();
+        const selectedGame = games.find((game) =>
+            game.selections.some((item) => item.id === selection.id)
+        );
+
+        if (!selectedGame || !isGameOpen(selectedGame, submittedAt)) {
+            setError("This game is no longer available.");
+            return;
+        }
+
+        if (isMakeup && (deadlineMs === null || submittedAt >= deadlineMs)) {
+            setError("The makeup pick deadline has passed.");
+            return;
+        }
+
+        if (!isMakeup && (myExpiryMs === null || submittedAt >= myExpiryMs)) {
+            setError("Your draft clock has expired.");
+            return;
+        }
 
         setSubmittingPick(true);
         setError("");

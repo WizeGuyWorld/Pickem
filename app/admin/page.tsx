@@ -5,6 +5,10 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { useRouter } from "next/navigation";
 import AppHeader from "@/components/AppHeader";
+import SeasonManagement from "@/components/SeasonManagement";
+import AdminPaymentManagement from "@/components/AdminPaymentManagement";
+
+type ActiveSeason = { id: number; name: string; season_year: number };
 
 type Week = {
     id: number;
@@ -90,22 +94,29 @@ type AdminPickSelection = {
     game_time: string | null;
 };
 
-type ParticipantPayment = {
-    id: number;
-    participant_id: number;
-    participant_name: string;
-    payment_type: "dues" | "penalty";
-    amount: number;
-    payment_method: string | null;
-    status: "pending" | "paid" | "rejected";
-    submitted_at: string;
-};
-
 export default function AdminPage() {
+    const [activeSeason, setActiveSeason] = useState<ActiveSeason | null>(null);
+    const [liveTurns, setLiveTurns] = useState<Turn[]>([]);
+    const [competitionReady, setCompetitionReady] = useState(false);
+    const [invitesReady, setInvitesReady] = useState(false);
+    const [seasonTransitioning, setSeasonTransitioning] = useState(false);
     const [week, setWeek] = useState<Week | null>(null);
     const [turns, setTurns] = useState<Turn[]>([]);
     const [loading, setLoading] = useState(true);
     const [working, setWorking] = useState(false);
+    const [grading, setGrading] = useState(false);
+
+    const [gradingSummary, setGradingSummary] = useState<{
+        pendingGames: number;
+        gradedGames: number;
+        gradedPicks: number;
+        skippedPicks: number;
+        waitingGames: number;
+        reviewGames: number;
+        apiRequests: number;
+        issues: string[];
+        message: string;
+    } | null>(null);
     const [message, setMessage] = useState("");
     const [error, setError] = useState("");
     const [league, setLeague] = useState("NFL");
@@ -130,7 +141,6 @@ export default function AdminPage() {
     const [inviteParticipantId, setInviteParticipantId] = useState("");
     const [inviteEmail, setInviteEmail] = useState("");
     const [inviteLoading, setInviteLoading] = useState(false);
-    const [participantPayments, setParticipantPayments] = useState<ParticipantPayment[]>([]);
     const [adminPickParticipants, setAdminPickParticipants] = useState<
         AdminPickParticipant[]
     >([]);
@@ -146,7 +156,7 @@ export default function AdminPage() {
     const selectedAdminWeek =
         weeks.find((item) => item.id === adminWeekId) ?? week;
 
-    const onClock = turns.find(
+    const onClock = liveTurns.find(
         (turn) => turn.status === "on_clock"
     );
 
@@ -172,6 +182,21 @@ export default function AdminPage() {
     async function loadAdmin(selectedWeekId?: number) {
         setLoading(true);
         setError("");
+        setCompetitionReady(false);
+        setInvitesReady(false);
+        setActiveSeason(null);
+        setWeek(null);
+        setWeeks([]);
+        setLiveTurns([]);
+        setTurns([]);
+        setLockedPicks([]);
+        setImportedGames([]);
+        setAdminPickParticipants([]);
+        setAdminPickSelections([]);
+        setInviteParticipants([]);
+        setAdminPickParticipantId("");
+        setAdminPickSelectionId("");
+        setSelectedOddsGames([]);
 
         try {
             const {
@@ -201,6 +226,42 @@ export default function AdminPage() {
             setAuthorized(true);
 
             // -----------------------------------------
+            // PARTICIPANT INVITES
+            // -----------------------------------------
+
+            const {
+                data: inviteData,
+                error: inviteError,
+            } = await supabase
+                .from("participants")
+                .select(
+                    "id, name, email, auth_user_id, is_admin"
+                )
+                .eq("active", true)
+                .order("draft_position");
+
+            if (inviteError) {
+                setError(`Participant accounts: ${inviteError.message}`);
+            } else {
+                setInviteParticipants(
+                    (inviteData as InviteParticipant[]) ?? []
+                );
+                setInvitesReady(true);
+            }
+
+            const { data: seasonData, error: seasonError } = await supabase
+                .from("seasons")
+                .select("id, name, season_year")
+                .eq("status", "active")
+                .maybeSingle();
+            if (seasonError) throw new Error(seasonError.message);
+            setActiveSeason(seasonData as ActiveSeason | null);
+            if (!seasonData) {
+                setAdminWeekId(null);
+                return;
+            }
+
+            // -----------------------------------------
             // LOAD THE PUBLIC / LIVE WEEK
             // -----------------------------------------
 
@@ -210,21 +271,21 @@ export default function AdminPage() {
                     .select(
                         "id, week_number, status, reveal_pick_names, is_active"
                     )
+                    .eq("season_id", seasonData.id)
                     .eq("is_active", true)
-                    .single();
+                    .maybeSingle();
 
-            if (weekError || !weekData) {
-                throw new Error(
-                    weekError?.message ??
-                    "Active week could not be loaded."
-                );
+            if (weekError) throw new Error(weekError.message);
+            if (!weekData) {
+                setAdminWeekId(null);
+                return;
             }
 
             // Keep this as the actual public/live week
             setWeek(weekData as Week);
 
             // -----------------------------------------
-            // LOAD ALL WEEKS
+            // LOAD WEEKS IN THE ACTIVE SEASON ONLY
             // -----------------------------------------
 
             const { data: weeksData, error: weeksError } =
@@ -233,6 +294,7 @@ export default function AdminPage() {
                     .select(
                         "id, week_number, status, is_active"
                     )
+                    .eq("season_id", seasonData.id)
                     .order("week_number");
 
             if (weeksError) {
@@ -269,6 +331,14 @@ export default function AdminPage() {
             }
 
             setAdminWeekId(adminWeek.id);
+
+            const { data: gamesData, error: gamesError } = await supabase
+                .from("games")
+                .select("id, away_team, home_team, league, external_id, game_time")
+                .eq("week_id", adminWeek.id)
+                .order("game_time", { ascending: true });
+            if (gamesError) throw new Error(gamesError.message);
+            setImportedGames((gamesData ?? []) as ImportedGame[]);
 
             // -----------------------------------------
             // ADMIN PICK PARTICIPANTS
@@ -348,9 +418,18 @@ export default function AdminPage() {
                 throw new Error(turnError.message);
             }
 
-            setTurns(
-                (turnData as unknown as Turn[]) ?? []
-            );
+            setTurns((turnData as unknown as Turn[]) ?? []);
+            if (adminWeek.id === weekData.id) {
+                setLiveTurns((turnData as unknown as Turn[]) ?? []);
+            } else {
+                const { data: liveData, error: liveError } = await supabase
+                    .from("draft_turns")
+                    .select("participant_id, turn_number, status, started_at, expires_at, participants(name)")
+                    .eq("week_id", weekData.id)
+                    .order("turn_number");
+                if (liveError) throw new Error(liveError.message);
+                setLiveTurns((liveData as unknown as Turn[]) ?? []);
+            }
 
             // -----------------------------------------
             // PICKS FOR SELECTED ADMIN WEEK
@@ -381,93 +460,7 @@ export default function AdminPage() {
                 (pickData as unknown as LockedPick[]) ?? []
             );
 
-            const { data: paymentsData, error: paymentsError } = await supabase
-                .from("participant_payments")
-                .select(`
-        id,
-        participant_id,
-        payment_type,
-        amount,
-        payment_method,
-        status,
-        submitted_at
-    `)
-                .order("submitted_at", {
-                    ascending: false,
-                });
-
-            if (paymentsError) {
-                setError(paymentsError.message);
-                return;
-            }
-
-            const paymentParticipantIds = [
-                ...new Set(
-                    (paymentsData ?? []).map(
-                        (payment) => payment.participant_id
-                    )
-                ),
-            ];
-
-            let paymentParticipantMap = new Map<number, string>();
-
-            if (paymentParticipantIds.length > 0) {
-                const {
-                    data: paymentParticipants,
-                    error: paymentParticipantsError,
-                } = await supabase
-                    .from("participants")
-                    .select("id, name")
-                    .in("id", paymentParticipantIds);
-
-                if (paymentParticipantsError) {
-                    setError(paymentParticipantsError.message);
-                    return;
-                }
-
-                paymentParticipantMap = new Map(
-                    (paymentParticipants ?? []).map(
-                        (participant) => [
-                            participant.id,
-                            participant.name,
-                        ]
-                    )
-                );
-            }
-
-            setParticipantPayments(
-                (paymentsData ?? []).map((payment) => ({
-                    ...payment,
-                    amount: Number(payment.amount),
-                    participant_name:
-                        paymentParticipantMap.get(
-                            payment.participant_id
-                        ) ?? "Unknown Participant",
-                }))
-            );
-
-            // -----------------------------------------
-            // PARTICIPANT INVITES
-            // -----------------------------------------
-
-            const {
-                data: inviteData,
-                error: inviteError,
-            } = await supabase
-                .from("participants")
-                .select(
-                    "id, name, email, auth_user_id, is_admin"
-                )
-                .eq("active", true)
-                .order("draft_position");
-
-            if (inviteError) {
-                throw new Error(inviteError.message);
-            }
-
-            setInviteParticipants(
-                (inviteData as InviteParticipant[]) ?? []
-            );
+            setCompetitionReady(true);
         } catch (err) {
             setError(
                 err instanceof Error
@@ -477,6 +470,25 @@ export default function AdminPage() {
         } finally {
             setLoading(false);
         }
+    }
+
+    async function handleSeasonChanged(success: string) {
+        // Discard all season-specific editing state after finalization or activation.
+        setAdminWeekId(null);
+        setOddsGames([]);
+        setSelectedOddsGames([]);
+        setOddsDateFilter("");
+        setAwayTeam("");
+        setHomeTeam("");
+        setAwaySpread("");
+        setHomeSpread("");
+        setTotal("");
+        setGameTime("");
+        setNewWeekNumber("");
+        setAdminPickParticipantId("");
+        setAdminPickSelectionId("");
+        setMessage(success);
+        await loadAdmin();
     }
 
     async function startDraft() {
@@ -606,8 +618,8 @@ export default function AdminPage() {
         setMessage("");
         setError("");
 
-        const { error } = await supabase.rpc("add_game_with_lines", {
-            p_week_number: selectedAdminWeek.week_number,
+        const { error } = await supabase.rpc("add_game_with_lines_by_week", {
+            p_week_id: selectedAdminWeek.id,
             p_league: league,
             p_away_team: awayTeam,
             p_home_team: homeTeam,
@@ -637,6 +649,64 @@ export default function AdminPage() {
         }
 
         setWorking(false);
+    }
+
+    async function autoGradePicks() {
+        if (grading || working || !activeSeason) return;
+
+        setGrading(true);
+        setWorking(true);
+        setGradingSummary(null);
+        setMessage("");
+        setError("");
+
+        try {
+            const {
+                data: { session },
+                error: sessionError,
+            } = await supabase.auth.getSession();
+
+            if (sessionError || !session?.access_token) {
+                throw new Error(
+                    "Your login session has expired."
+                );
+            }
+
+            const response = await fetch("/api/grade-picks", {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${session.access_token}`,
+                },
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(
+                    data.error ?? "Automatic grading failed."
+                );
+            }
+
+            setGradingSummary(data);
+
+            if (data.gradedPicks > 0) {
+                await loadAdmin(selectedAdminWeek?.id);
+            }
+
+            setMessage(
+                data.message ?? "Score check completed."
+            );
+
+        } catch (err) {
+            setError(
+                err instanceof Error
+                    ? err.message
+                    : "Unable to grade picks."
+            );
+        } finally {
+            setGrading(false);
+            setWorking(false);
+        }
     }
 
     async function setPickResult(
@@ -706,7 +776,7 @@ export default function AdminPage() {
             setError(error.message);
         } else {
             setMessage("Active week changed.");
-            await loadAdmin();
+            await loadAdmin(weekId);
         }
 
         setWorking(false);
@@ -755,7 +825,7 @@ export default function AdminPage() {
         setMessage("");
         setError("");
 
-        const { error } = await supabase.rpc(
+        const { data, error } = await supabase.rpc(
             "admin_rollover_week"
         );
 
@@ -763,7 +833,7 @@ export default function AdminPage() {
             setError(error.message);
         } else {
             setMessage("Next week created and made active.");
-            await loadAdmin();
+            await loadAdmin(Number(data));
         }
 
         setWorking(false);
@@ -877,6 +947,7 @@ export default function AdminPage() {
                 `${imported} game(s) imported into Week ${adminWeek.week_number}.`
             );
             setSelectedOddsGames([]);
+            await loadAdmin(adminWeek.id);
         } catch (err) {
             setError(
                 err instanceof Error
@@ -943,37 +1014,9 @@ export default function AdminPage() {
                 (importedGameData as ImportedGame[]) ?? []
             );
 
-            async function removeGame(gameId: number) {
-                const confirmed = window.confirm(
-                    "Remove this game from the active week?"
-                );
-
-                if (!confirmed) return;
-
-                setWorking(true);
-                setError("");
-                setMessage("");
-
-                const { error } = await supabase.rpc(
-                    "admin_remove_game",
-                    {
-                        p_game_id: gameId,
-                    }
-                );
-
-                if (error) {
-                    setError(error.message);
-                } else {
-                    setMessage("Game removed.");
-                    await loadAdmin();
-                }
-
-                setWorking(false);
-            }
-
             let updated = 0;
 
-            for (const imported of importedGames ?? []) {
+            for (const imported of importedGameData ?? []) {
                 const fresh = freshGames.find(
                     (game) => game.external_id === imported.external_id
                 );
@@ -1010,6 +1053,7 @@ export default function AdminPage() {
             }
 
             setMessage(`${updated} imported game(s) refreshed.`);
+            await loadAdmin(adminWeek.id);
         } catch (err) {
             setError(
                 err instanceof Error
@@ -1330,45 +1374,6 @@ export default function AdminPage() {
         }
     }
 
-    async function updatePaymentStatus(
-        paymentId: number,
-        status: "paid" | "rejected"
-    ) {
-        const confirmed = window.confirm(
-            status === "paid"
-                ? "Mark this payment as verified and paid?"
-                : "Reject this payment submission?"
-        );
-
-        if (!confirmed) return;
-
-        setWorking(true);
-        setError("");
-
-        const {
-            data: { user },
-        } = await supabase.auth.getUser();
-
-        const { error } = await supabase
-            .from("participant_payments")
-            .update({
-                status,
-                verified_at: new Date().toISOString(),
-                verified_by: user?.id ?? null,
-            })
-            .eq("id", paymentId);
-
-        if (error) {
-            setError(error.message);
-            setWorking(false);
-            return;
-        }
-
-        await loadAdmin(adminWeekId ?? undefined);
-
-        setWorking(false);
-    }
-
     async function deleteParticipantLogin(
         participantId: number,
         participantName: string
@@ -1449,7 +1454,7 @@ export default function AdminPage() {
 
     return (
         <main className="min-h-screen bg-zinc-950 pb-24 text-white">
-            <div className="mx-auto max-w-7x1 px-4 py-6">
+            <div className="mx-auto max-w-7xl px-4 py-6">
                 <AppHeader /> 
                 <header className="mb-6">
                     <p className="text-sm font-semibold uppercase tracking-[0.25em] text-emerald-400">
@@ -1461,8 +1466,10 @@ export default function AdminPage() {
                     </h1>
 
                     <p className="mt-1 text-sm text-zinc-400">
-                        Editing Week {selectedAdminWeek?.week_number}
-                        {selectedAdminWeek?.id === week?.id ? " - LIVE" : ""}
+                        {activeSeason?.name ?? "Offseason"}
+                        {competitionReady && selectedAdminWeek
+                            ? ` · Editing Week ${selectedAdminWeek.week_number}${selectedAdminWeek.id === week?.id ? " - LIVE" : ""}`
+                            : ""}
                     </p>
                 </header>
 
@@ -1478,6 +1485,25 @@ export default function AdminPage() {
                     </div>
                 )}
 
+                <SeasonManagement
+                    disabled={working || adminPickSubmitting || oddsLoading || inviteLoading}
+                    onSeasonChanged={handleSeasonChanged}
+                    onLifecycleBusyChange={setSeasonTransitioning}
+                />
+
+                <fieldset disabled={seasonTransitioning} className="min-w-0 border-0 p-0 disabled:opacity-60">
+                {!competitionReady && (
+                    <section className="mb-5 rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
+                        <p className="font-bold">Competition controls unavailable</p>
+                        <p className="mt-2 text-sm text-zinc-400">
+                            {activeSeason
+                                ? error ? "Reload to try loading the active week again." : "There is no active competition week. Season management and payments are still available."
+                                : "No active season. You can still manage seasons, participant accounts, and payments."}
+                        </p>
+                        <button onClick={() => loadAdmin()} className="mt-3 rounded-xl bg-zinc-800 px-4 py-2 font-bold">Reload</button>
+                    </section>
+                )}
+                {invitesReady && (
                 <section className="mb-5 rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
                     <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
                         Participant Invites
@@ -1585,20 +1611,29 @@ export default function AdminPage() {
                     ))}
                     
                 </section>
+                )}
 
+                {competitionReady && <>
                 <section className="mb-5 rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
                     <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
                         Admin Week
                     </p>
 
                     <p className="mt-2 text-sm text-zinc-400">
-                        Choose a week to edit. This does not change the public active week.
+                        Choose a week in {activeSeason?.name} to edit. This does not change the public active week.
                     </p>
 
                     <select
                         value={adminWeekId ?? ""}
+                        disabled={working || adminPickSubmitting || oddsLoading}
                         onChange={(e) => {
                             const id = Number(e.target.value);
+                            setAwayTeam("");
+                            setHomeTeam("");
+                            setAwaySpread("");
+                            setHomeSpread("");
+                            setTotal("");
+                            setGameTime("");
                             setAdminWeekId(id);
                             loadAdmin(id);
                         }}
@@ -1722,7 +1757,7 @@ export default function AdminPage() {
 
                 <section className="mb-5 rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
                     <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
-                        On The Clock
+                        On The Clock — Live Week
                     </p>
 
                     {onClock ? (
@@ -1929,7 +1964,7 @@ export default function AdminPage() {
                                 disabled={
                                     working ||
                                     selectedOddsGames.length === 0 ||
-                                    week?.status !== "setup"
+                                    selectedAdminWeek?.status !== "setup"
                                 }
                                 className="mt-4 w-full rounded-2xl bg-emerald-500 py-3 font-bold text-black disabled:opacity-40"
                             >
@@ -1941,7 +1976,7 @@ export default function AdminPage() {
                                 disabled={
                                     working ||
                                     filteredOddsGames.length === 0 ||
-                                    week?.status !== "setup"
+                                    selectedAdminWeek?.status !== "setup"
                                 }
                                 className="mt-3 w-full rounded-2xl border border-emerald-500/30 bg-emerald-500/10 py-3 font-bold text-emerald-400 disabled:opacity-40"
                             >
@@ -1950,13 +1985,13 @@ export default function AdminPage() {
 
                             <button
                                 onClick={refreshImportedLines}
-                                disabled={working || week?.status !== "setup"}
+                                disabled={working || selectedAdminWeek?.status !== "setup"}
                                 className="mt-3 w-full rounded-2xl border border-emerald-500/30 bg-emerald-500/10 py-3 font-bold text-emerald-400 disabled:opacity-40"
                             >
                                 Refresh Imported Lines
                             </button>
 
-                            {week?.status !== "setup" && (
+                            {selectedAdminWeek?.status !== "setup" && (
                                 <p className="mt-2 text-center text-xs text-yellow-400">
                                     Odds imports are locked after the draft starts.
                                 </p>
@@ -2034,7 +2069,7 @@ export default function AdminPage() {
 
                         <button
                             onClick={addGame}
-                            disabled={working}
+                            disabled={working || selectedAdminWeek?.status !== "setup"}
                             className="w-full rounded-2xl bg-emerald-500 py-3 font-bold text-black disabled:opacity-50"
                         >
                             Add Game + 4 Picks
@@ -2152,6 +2187,115 @@ export default function AdminPage() {
                     </div>
                 </section>
 
+                        <section className="mb-5 rounded-3xl border border-emerald-500/20 bg-zinc-900 p-5">
+
+                            <p className="text-xs font-bold uppercase tracking-[0.2em] text-emerald-400">
+                                Automatic Grading
+                            </p>
+
+                            <h2 className="mt-2 text-xl font-bold">
+                                Final Scores
+                            </h2>
+
+                            <p className="mt-2 text-sm text-zinc-400">
+                                Retrieve final NFL and college football scores
+                                and grade eligible picks across the active season.
+                                Existing results will not be overwritten.
+                            </p>
+
+                            <button
+                                onClick={autoGradePicks}
+                                disabled={grading || working || !activeSeason}
+                                className="mt-4 w-full rounded-2xl bg-emerald-500 py-3 font-bold text-black hover:bg-emerald-400 disabled:opacity-50"
+                            >
+                                {grading
+                                    ? "Checking Final Scores..."
+                                    : "Auto Grade Picks"}
+                            </button>
+
+                            {gradingSummary && (
+                                <div className="mt-5">
+
+                                    <div className="grid grid-cols-3 gap-3">
+
+                                        <div className="rounded-2xl bg-zinc-950 p-3">
+                                            <p className="text-xs text-zinc-500">
+                                                Picks Graded
+                                            </p>
+
+                                            <p className="mt-1 text-2xl font-bold text-emerald-400">
+                                                {gradingSummary.gradedPicks}
+                                            </p>
+                                        </div>
+
+                                        <div className="rounded-2xl bg-zinc-950 p-3">
+                                            <p className="text-xs text-zinc-500">
+                                                Awaiting Final
+                                            </p>
+
+                                            <p className="mt-1 text-2xl font-bold text-yellow-400">
+                                                {gradingSummary.waitingGames}
+                                            </p>
+                                        </div>
+
+                                        <div className="rounded-2xl bg-zinc-950 p-3">
+                                            <p className="text-xs text-zinc-500">
+                                                Needs Review
+                                            </p>
+
+                                            <p className="mt-1 text-2xl font-bold text-red-400">
+                                                {gradingSummary.reviewGames}
+                                            </p>
+                                        </div>
+
+                                    </div>
+
+                                    <div className="mt-4 space-y-1 text-sm text-zinc-400">
+                                        <p>
+                                            Eligible games: {gradingSummary.pendingGames}
+                                        </p>
+
+                                        <p>
+                                            Games graded: {gradingSummary.gradedGames}
+                                        </p>
+
+                                        <p>
+                                            Picks requiring review: {gradingSummary.skippedPicks}
+                                        </p>
+
+                                        <p>
+                                            API requests: {gradingSummary.apiRequests}
+                                        </p>
+                                    </div>
+
+                                    <p className="mt-3 text-sm font-semibold text-emerald-400">
+                                        {gradingSummary.message}
+                                    </p>
+
+                                    {gradingSummary.issues.length > 0 && (
+                                        <div className="mt-4 rounded-2xl border border-yellow-500/20 bg-yellow-500/10 p-3">
+
+                                            <p className="mb-2 text-sm font-bold text-yellow-400">
+                                                Commissioner Review
+                                            </p>
+
+                                            {gradingSummary.issues.map((issue, index) => (
+                                                <p
+                                                    key={index}
+                                                    className="mt-1 text-xs text-yellow-200"
+                                                >
+                                                    {issue}
+                                                </p>
+                                            ))}
+
+                                        </div>
+                                    )}
+
+                                </div>
+                            )}
+
+                        </section>
+
                 <section className="mb-5 rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
                     <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
                         Enter Results
@@ -2213,7 +2357,7 @@ export default function AdminPage() {
 
                 <section className="rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
                     <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
-                        Draft Progress
+                        Draft Progress — Week {selectedAdminWeek?.week_number}
                     </p>
 
                     <div className="mt-4 space-y-3">
@@ -2237,105 +2381,9 @@ export default function AdminPage() {
                     </div>
                 </section>
 
-                <section className="rounded-2xl border border-zinc-800 bg-zinc-900 p-5">
-                    <div className="flex items-center justify-between gap-4">
-                        <div>
-                            <h2 className="text-xl font-black">
-                                Participant Payments
-                            </h2>
-
-                            <p className="mt-1 text-sm text-zinc-400">
-                                Verify participation dues and penalty payments.
-                            </p>
-                        </div>
-                    </div>
-
-                    {participantPayments.length === 0 ? (
-                        <p className="mt-4 text-sm text-zinc-500">
-                            No payment submissions yet.
-                        </p>
-                    ) : (
-                        <div className="mt-5 space-y-3">
-                            {participantPayments.map((payment) => (
-                                <div
-                                    key={payment.id}
-                                    className="rounded-xl border border-zinc-800 bg-zinc-950 p-4"
-                                >
-                                    <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-                                        <div>
-                                            <p className="font-black">
-                                                {payment.participant_name}
-                                            </p>
-
-                                            <p className="mt-1 text-sm text-zinc-400">
-                                                {payment.payment_type === "dues"
-                                                    ? "Participation Dues"
-                                                    : "Penalty Payment"}
-                                            </p>
-
-                                            <p className="mt-1 text-xs text-zinc-500">
-                                                {payment.payment_method?.toUpperCase() ?? "Unknown Method"}
-                                            </p>
-                                        </div>
-
-                                        <div className="sm:text-right">
-                                            <p className="text-xl font-black">
-                                                ${payment.amount.toFixed(2)}
-                                            </p>
-
-                                            <p
-                                                className={`mt-1 text-xs font-black uppercase ${payment.status === "paid"
-                                                        ? "text-emerald-400"
-                                                        : payment.status === "rejected"
-                                                            ? "text-red-400"
-                                                            : "text-yellow-400"
-                                                    }`}
-                                            >
-                                                {payment.status}
-                                            </p>
-                                        </div>
-                                    </div>
-
-                                    {payment.status === "pending" && (
-                                        <div className="mt-4 grid grid-cols-2 gap-2">
-                                            <button
-                                                type="button"
-                                                disabled={working}
-                                                onClick={() =>
-                                                    updatePaymentStatus(
-                                                        payment.id,
-                                                        "paid"
-                                                    )
-                                                }
-                                                className="rounded-xl bg-emerald-500 px-4 py-3 font-bold text-black disabled:opacity-50"
-                                            >
-                                                Mark Paid
-                                            </button>
-
-                                            <button
-                                                type="button"
-                                                disabled={working}
-                                                onClick={() =>
-                                                    updatePaymentStatus(
-                                                        payment.id,
-                                                        "rejected"
-                                                    )
-                                                }
-                                                className="rounded-xl border border-red-700 bg-red-950/30 px-4 py-3 font-bold text-red-300 disabled:opacity-50"
-                                            >
-                                                Reject
-                                            </button>
-                                        </div>
-                                    )}
-                                </div>
-                            ))}
-                        </div>
-                    )}
-                </section>
-
                 <section className="mb-5 rounded-3xl border border-zinc-800 bg-zinc-900 p-5">
                     <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
-                        Imported Games
+                        Imported Games — Week {selectedAdminWeek?.week_number}
                     </p>
 
                     <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -2367,6 +2415,9 @@ export default function AdminPage() {
                         ))}
                     </div>
                 </section>
+                </>}
+                <AdminPaymentManagement />
+                </fieldset>
             </div>
 
             <div className="fixed bottom-4 right-4">
